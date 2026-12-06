@@ -1,0 +1,781 @@
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 75400b6..c66b8d7 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -386,6 +386,13 @@ pub fn run(
+         const SUPPORTED: &str =
+             "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+         if let Some(style) = style {
++            // Keyboard prompts name the mouse and keyboard bindings' keys
++            // (`VICTORY_KBM_GTA=1`), not the plain stand-in pad's.
++            if style == Style::KeyCaps
++                && let Some(keys) = victory_hle::modules::gameinput::kbm_prompt_keys()
++            {
++                crate::prompts::use_bound_keys(keys);
++            }
+             if hash.as_str() == SUPPORTED {
+                 let offsets = HookOffsets {
+                     movie_address_builder: PointerOffset(0x62f_3388),
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index a7ef41f..7c51081 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -23,6 +23,7 @@ use crate::{HleExport, HleModule};
+ use victory_core::pad::{fallback_key, PadControl};
+ 
+ mod hid;
++mod kbm;
+ 
+ /// The documented errors.
+ pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
+@@ -85,39 +86,11 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+     (fallback_key(PadControl::RightStick), RIGHT_STICK),
+ ];
+ 
+-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
+-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
+-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
+-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
+-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
+-const GTA_BUTTONS: [(u8, u32); 26] = [
+-    (0x1B, MENU),           // Esc (also unlocks mouse look)
+-    (b'P', MENU),           // Pause / Map
+-    (b'V', VIEW),           // Change camera perspective
+-    (0xA0, A),              // Left Shift: Sprint
+-    (0xA1, A),              // Right Shift: Sprint
+-    (0x0D, A),              // Enter: Confirm (menus)
+-    (0x20, X),              // Space: Jump / Climb / Vault
+-    (b'X', X),              // X fallback
+-    (b'R', B),              // Reload / Melee
+-    (0x08, B),              // Backspace: Back / Cancel (menus)
+-    (b'F', Y),              // Enter / Exit vehicle
+-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
+-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
+-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
+-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
+-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
+-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
+-    (b'H', RIGHT_STICK),    // H fallback (R3)
+-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
+-    (0x27, RIGHT),          // Right arrow (D-pad Right)
+-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
+-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
+-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
+-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
+-    (0x25, LEFT),           // Left arrow (D-pad Left)
+-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
+-];
++// PC keyboard + mouse bindings for the stand-in gamepad
++// (`VICTORY_KBM_GTA=1`) are in [`kbm`]: W/A/S/D stay the left stick, the
++// mouse (mouse look, F2 or a click in the window) the right stick.
++// `Host::keys()` reports specific left/right modifiers (`0xA0..=0xA5`)
++// rather than generic `0x10..=0x12`.
+ 
+ /// Whether GTA mouse-look lock (`~` / `F2`) is currently active; read by
+ /// `lifecycle` on `WM_SETCURSOR` to auto-hide the Windows cursor inside the
+@@ -184,6 +157,22 @@ fn mouse_invert_y() -> bool {
+     *INVERT
+ }
+ 
++/// Whether a left click in the window locks mouse look
++/// (`VICTORY_MOUSE_CLICK_LOCK`, on unless `0`).
++#[cfg(windows)]
++fn mouse_click_lock() -> bool {
++    static ON: LazyLock<bool> =
++        LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_CLICK_LOCK").is_none_or(|v| v != "0"));
++    *ON
++}
++
++/// Prompts for `VICTORY_PROMPTS=keyboard` with `VICTORY_KBM_GTA=1`: each
++/// control's keys, first choice first. `None` without mouse and keyboard
++/// bindings (the prompts then show the plain stand-in pad's keys).
++pub fn kbm_prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
++    gta_kbm().then(|| kbm::bindings().prompt_keys())
++}
++
+ /// Exponentially smoothed mouse-delta to right-stick velocity converter.
+ ///
+ /// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
+@@ -306,6 +295,9 @@ trait Source: Send {
+ }
+ 
+ fn fallback(keys: &[KeyState]) -> PadState {
++    if gta_kbm() {
++        kbm::bindings().update_mode(|vk| keys.iter().any(|k| k.virtual_key == vk));
++    }
+     fallback_for(keys, gta_kbm())
+ }
+ 
+@@ -317,14 +309,21 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+             0.0
+         }
+     };
+-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
+-    PadState {
+-        buttons: table
++    let (buttons, left_trigger, right_trigger) = if gta {
++        // Mouse buttons come from `Source::mouse_pad`, not from here.
++        let pad = kbm::bindings().pad(|vk| !kbm::MOUSE_KEYS.contains(&vk) && on(vk) != 0.0);
++        (pad.buttons, pad.left_trigger, pad.right_trigger)
++    } else {
++        let buttons = FALLBACK_BUTTONS
+             .iter()
+             .filter(|(vk, _)| on(*vk) != 0.0)
+-            .fold(0, |all, (_, bit)| all | bit),
+-        left_trigger: if gta { 0.0 } else { on(b'Z') },
+-        right_trigger: if gta { 0.0 } else { on(b'C') },
++            .fold(0, |all, (_, bit)| all | bit);
++        (buttons, on(b'Z'), on(b'C'))
++    };
++    PadState {
++        buttons,
++        left_trigger,
++        right_trigger,
+         left_x: on(b'D') - on(b'A'),
+         left_y: on(b'W') - on(b'S'),
+         right_x: on(b'L') - on(b'J'),
+@@ -1420,6 +1419,12 @@ mod host {
+         mouse_last_poll: Option<Instant>,
+         mouse_look: MouseLook,
+         mouse_buttons: MouseButtons,
++        /// Mouse 4 and 5 (the third is unused).
++        mouse_side_buttons: MouseButtons,
++        /// Left button state at the last poll, for click-to-lock.
++        click_was_down: bool,
++        /// The click that locked mouse look, held back until released.
++        swallow_click: bool,
+     }
+ 
+     impl Host {
+@@ -1451,6 +1456,9 @@ mod host {
+             self.mouse_last_poll = None;
+             self.toggle_was_down = false;
+             self.mouse_buttons.reset();
++            self.mouse_side_buttons.reset();
++            self.click_was_down = false;
++            self.swallow_click = false;
+         }
+     }
+ 
+@@ -1580,9 +1588,9 @@ mod host {
+             }
+             self.toggle_was_down = toggle_down;
+ 
+-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
++            // A key bound to the pause menu (Esc, P, M) frees the mouse so the
+             // user is never trapped in mouse-look mode.
+-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
++            if self.mouse_locked && kbm::bindings().menu_keys().any(|vk| key_down(i32::from(vk))) {
+                 self.set_mouse_locked(false, Some(hwnd));
+                 self.just_locked = false;
+                 self.mouse_look.reset();
+@@ -1600,6 +1608,24 @@ mod host {
+                 return PadState::default();
+             }
+ 
++            // A left click in the window locks mouse look, as in PC games
++            // (`VICTORY_MOUSE_CLICK_LOCK=0`: F2 only). The click itself is
++            // not passed on.
++            let in_client =
++                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
++            let click = key_down(0x01);
++            if click && !self.click_was_down && !self.mouse_locked && in_client && mouse_click_lock() {
++                self.set_mouse_locked(true, Some(hwnd));
++                self.just_locked = true;
++                self.mouse_look.reset();
++                self.swallow_click = true;
++                tracing::info!("mouse look locked (click)");
++            }
++            self.click_was_down = click;
++            if !click {
++                self.swallow_click = false;
++            }
++
+             let now = Instant::now();
+             let dt = self
+                 .mouse_last_poll
+@@ -1647,27 +1673,19 @@ mod host {
+                 (0.0, 0.0)
+             };
+ 
+-            let in_client =
+-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
+-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+-                self.mouse_locked || in_client,
+-            );
+-            let mut pad = PadState {
++            let eligible = self.mouse_locked || in_client;
++            let [lmb, rmb, mmb] =
++                self.mouse_buttons.update([key_down(0x01) && !self.swallow_click, key_down(0x02), key_down(0x04)], eligible);
++            let [m4, m5, _] = self.mouse_side_buttons.update([key_down(0x05), key_down(0x06), false], eligible);
++            let held = [lmb, rmb, mmb, m4, m5];
++            let buttons = kbm::bindings().pad(|vk| {
++                kbm::MOUSE_KEYS.iter().zip(held).any(|(&key, down)| key == vk && down)
++            });
++            PadState {
+                 right_x,
+                 right_y,
+-                ..Default::default()
+-            };
+-            if lmb {
+-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+-            }
+-            if rmb {
+-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+-            }
+-            if mmb {
+-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
++                ..buttons
+             }
+-            pad
+         }
+     }
+ 
+@@ -2216,7 +2234,7 @@ mod tests {
+             key(b'Q'), // Q -> RB (Cover)
+             key(0xA2), // Left Ctrl -> L3 (Crouch)
+             key(b'C'), // C -> R3 (Look behind), not RT
+-            key(b'E'), // E -> D-pad Right (Interact)
++            key(b'E'), // E -> A (Interact)
+             key(b'Z'), // Z -> D-pad Down (Minimap), not LT
+             key(b'V'), // V -> View (Camera)
+             key(0x1B), // Esc -> Menu
+@@ -2231,7 +2249,6 @@ mod tests {
+                 | RIGHT_SHOULDER
+                 | LEFT_STICK
+                 | RIGHT_STICK
+-                | RIGHT
+                 | DOWN
+                 | VIEW
+                 | MENU
+diff --git a/crates/victory-hle/src/modules/gameinput/kbm.rs b/crates/victory-hle/src/modules/gameinput/kbm.rs
+new file mode 100644
+index 0000000..8cbc866
+--- /dev/null
++++ b/crates/victory-hle/src/modules/gameinput/kbm.rs
+@@ -0,0 +1,524 @@
++//! PC keyboard + mouse bindings for the stand-in gamepad (`VICTORY_KBM_GTA=1`).
++//!
++//! Every key and mouse button drives one gamepad control. There are two
++//! tables: on foot and driving. Driving mode is switched with
++//! `VICTORY_KBM_DRIVE_KEY` (default `B`); in it W and S also press the
++//! gas (RT) and brake (LT) triggers, as on PC. Both tables can be changed
++//! without rebuilding:
++//!
++//! * `VICTORY_KBM_MAP=E:A,T:RIGHT,G:none` changes the on-foot table (and,
++//!   through it, the driving table),
++//! * `VICTORY_KBM_DRIVE_MAP=Space:RB` changes the driving table only,
++//! * `VICTORY_KBM_DRIVE_KEY=B` picks the key that switches driving mode
++//!   (`none`: no key),
++//! * `VICTORY_KBM_DRIVE_AUTO=1` also switches it with every press of the
++//!   key bound to Y (enter / exit vehicle).
++//!
++//! Entries are `key:control`, separated by commas (the launcher's
++//! overrides field uses semicolons between variables). A key named in an
++//! entry loses its default controls; `key:none` leaves it unbound. W, A,
++//! S, D (left stick), I, J, K, L (right stick) and F2 (mouse look) are
++//! fixed.
++
++use std::sync::LazyLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use victory_core::pad::PadControl;
++
++use super::{
++    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
++    RIGHT_STICK, UP, VIEW, X, Y,
++};
++
++/// What a key drives on the stand-in pad.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Target {
++    /// One of the pad's buttons (its bit).
++    Button(u32),
++    /// The left trigger (LT), fully pressed.
++    LeftTrigger,
++    /// The right trigger (RT), fully pressed.
++    RightTrigger,
++    /// Nothing.
++    None,
++}
++
++/// Virtual keys of the mouse buttons, as `GetAsyncKeyState` takes them.
++pub(super) const VK_LMB: u8 = 0x01;
++pub(super) const VK_RMB: u8 = 0x02;
++pub(super) const VK_MMB: u8 = 0x04;
++pub(super) const VK_MOUSE4: u8 = 0x05;
++pub(super) const VK_MOUSE5: u8 = 0x06;
++
++/// The mouse buttons, in the order `Host::mouse_pad` reads them.
++pub(super) const MOUSE_KEYS: [u8; 5] = [VK_LMB, VK_RMB, VK_MMB, VK_MOUSE4, VK_MOUSE5];
++
++/// On foot, as in GTA V on PC where the pad allows it. The first key of a
++/// control is the one a keyboard button prompt shows.
++const ON_FOOT: &[(u8, Target)] = &[
++    // Interact / pick up / talk / confirm, and sprint (all A on the pad).
++    (b'E', Target::Button(A)),
++    (0xA0, Target::Button(A)), // Left Shift
++    (0xA1, Target::Button(A)), // Right Shift
++    (0x0D, Target::Button(A)), // Enter
++    // Jump / climb.
++    (0x20, Target::Button(X)), // Space
++    // Reload / melee / back.
++    (b'R', Target::Button(B)),
++    (0x08, Target::Button(B)), // Backspace
++    // Enter / exit vehicle.
++    (b'F', Target::Button(Y)),
++    // Weapon wheel, cover.
++    (0x09, Target::Button(LEFT_SHOULDER)), // Tab
++    (b'Q', Target::Button(RIGHT_SHOULDER)),
++    // Crouch / stealth, look behind.
++    (0xA2, Target::Button(LEFT_STICK)), // Left Ctrl
++    (0xA3, Target::Button(LEFT_STICK)), // Right Ctrl
++    (b'C', Target::Button(RIGHT_STICK)),
++    // Pause menu and map, camera view.
++    (0x1B, Target::Button(MENU)), // Esc
++    (b'P', Target::Button(MENU)),
++    (b'M', Target::Button(MENU)),
++    (b'V', Target::Button(VIEW)),
++    // D-pad: phone up, minimap down, left and right.
++    (0x26, Target::Button(UP)),   // Up arrow
++    (0x28, Target::Button(DOWN)), // Down arrow
++    (b'Z', Target::Button(DOWN)),
++    (0x25, Target::Button(LEFT)), // Left arrow
++    (b'G', Target::Button(LEFT)),
++    (0x27, Target::Button(RIGHT)), // Right arrow
++    (b'T', Target::Button(RIGHT)),
++    // Mouse: shoot, aim, look behind.
++    (VK_LMB, Target::RightTrigger),
++    (VK_RMB, Target::LeftTrigger),
++    (VK_MMB, Target::Button(RIGHT_STICK)),
++];
++
++/// Driving mode: these keys change, the rest stay as on foot.
++const DRIVING: &[(u8, Target)] = &[
++    (b'W', Target::RightTrigger),           // Gas
++    (b'S', Target::LeftTrigger),            // Brake / reverse
++    (0x20, Target::Button(RIGHT_SHOULDER)), // Space: handbrake
++    (b'E', Target::Button(LEFT_STICK)),     // Horn
++    (b'H', Target::Button(RIGHT)),          // Headlights
++    (b'Q', Target::Button(LEFT)),           // Radio
++];
++
++/// The bindings in force.
++pub(super) struct Bindings {
++    foot: Vec<(u8, Target)>,
++    drive: Vec<(u8, Target)>,
++    drive_key: Option<u8>,
++    drive_auto: bool,
++}
++
++static BINDINGS: LazyLock<Bindings> = LazyLock::new(|| {
++    let var = |name: &str| std::env::var(name).unwrap_or_default();
++    let bindings = Bindings::new(
++        &var("VICTORY_KBM_MAP"),
++        &var("VICTORY_KBM_DRIVE_MAP"),
++        &var("VICTORY_KBM_DRIVE_KEY"),
++        super::parse_env_flag(&var("VICTORY_KBM_DRIVE_AUTO")),
++    );
++    tracing::info!(
++        foot = bindings.foot.len(),
++        drive = bindings.drive.len(),
++        drive_key = ?bindings.drive_key,
++        drive_auto = bindings.drive_auto,
++        "keyboard and mouse bindings"
++    );
++    bindings
++});
++
++/// The bindings from the environment.
++pub(super) fn bindings() -> &'static Bindings {
++    &BINDINGS
++}
++
++/// Whether driving mode is on.
++static DRIVING_ON: AtomicBool = AtomicBool::new(false);
++/// Whether the driving-mode key was down at the last poll.
++static DRIVE_KEY_HELD: AtomicBool = AtomicBool::new(false);
++/// Whether a Y key was down at the last poll (`VICTORY_KBM_DRIVE_AUTO`).
++static Y_KEY_HELD: AtomicBool = AtomicBool::new(false);
++
++impl Bindings {
++    fn new(foot_map: &str, drive_map: &str, drive_key: &str, drive_auto: bool) -> Self {
++        let mut foot = ON_FOOT.to_vec();
++        apply(&mut foot, foot_map, "VICTORY_KBM_MAP");
++        let mut drive = foot.clone();
++        apply(&mut drive, &defaults_text(DRIVING), "driving defaults");
++        apply(&mut drive, drive_map, "VICTORY_KBM_DRIVE_MAP");
++        let drive_key = match drive_key.trim() {
++            "" => Some(b'B'),
++            name if name.eq_ignore_ascii_case("none") => None,
++            name => parse_key(name).or_else(|| {
++                tracing::warn!(key = name, "VICTORY_KBM_DRIVE_KEY: unknown key, using B");
++                Some(b'B')
++            }),
++        };
++        Bindings {
++            foot,
++            drive,
++            drive_key,
++            drive_auto,
++        }
++    }
++
++    /// The table in force.
++    fn table(&self) -> &[(u8, Target)] {
++        if DRIVING_ON.load(Ordering::Relaxed) {
++            &self.drive
++        } else {
++            &self.foot
++        }
++    }
++
++    /// Follows the driving-mode key; called once a poll with the keys down.
++    pub(super) fn update_mode(&self, down: impl Fn(u8) -> bool) {
++        let mut flip = false;
++        if let Some(key) = self.drive_key {
++            let held = down(key);
++            flip |= held && !DRIVE_KEY_HELD.swap(held, Ordering::Relaxed);
++            DRIVE_KEY_HELD.store(held, Ordering::Relaxed);
++        }
++        if self.drive_auto {
++            let held = self
++                .table()
++                .iter()
++                .any(|&(vk, target)| target == Target::Button(Y) && !is_mouse(vk) && down(vk));
++            flip |= held && !Y_KEY_HELD.swap(held, Ordering::Relaxed);
++            Y_KEY_HELD.store(held, Ordering::Relaxed);
++        }
++        if flip {
++            let on = !DRIVING_ON.fetch_xor(true, Ordering::Relaxed);
++            tracing::info!(driving = on, "keyboard driving mode");
++        }
++    }
++
++    /// The pad's buttons and triggers for the keys (or mouse buttons) down.
++    pub(super) fn pad(&self, down: impl Fn(u8) -> bool) -> PadState {
++        pad_for(self.table(), down)
++    }
++
++    /// The keys that open the pause menu (and free mouse look).
++    #[cfg_attr(not(windows), allow(dead_code))]
++    pub(super) fn menu_keys(&self) -> impl Iterator<Item = u8> + '_ {
++        self.table()
++            .iter()
++            .filter(|&&(_, target)| target == Target::Button(MENU))
++            .map(|&(vk, _)| vk)
++    }
++
++    /// Each control's keys, first choice first, for keyboard button prompts.
++    /// The right stick is the mouse and has none.
++    pub(super) fn prompt_keys(&self) -> Vec<(PadControl, Vec<u8>)> {
++        let mut out: Vec<(PadControl, Vec<u8>)> = Vec::new();
++        let mut add =
++            |control: PadControl, vk: u8| match out.iter_mut().find(|(c, _)| *c == control) {
++                Some((_, keys)) => keys.push(vk),
++                None => out.push((control, vec![vk])),
++            };
++        for &(vk, target) in &self.foot {
++            if let Some(control) = control_of(target) {
++                add(control, vk);
++            }
++        }
++        add(PadControl::LeftStickUp, b'W');
++        add(PadControl::LeftStickDown, b'S');
++        add(PadControl::LeftStickLeft, b'A');
++        add(PadControl::LeftStickRight, b'D');
++        out
++    }
++}
++
++/// The pad's buttons and triggers for `table` and the keys down.
++fn pad_for(table: &[(u8, Target)], down: impl Fn(u8) -> bool) -> PadState {
++    let mut pad = PadState::default();
++    for &(vk, target) in table {
++        if !down(vk) {
++            continue;
++        }
++        match target {
++            Target::Button(bit) => pad.buttons |= bit,
++            Target::LeftTrigger => pad.left_trigger = 1.0,
++            Target::RightTrigger => pad.right_trigger = 1.0,
++            Target::None => {}
++        }
++    }
++    pad
++}
++
++fn is_mouse(vk: u8) -> bool {
++    MOUSE_KEYS.contains(&vk)
++}
++
++/// The prompt control of a binding target.
++fn control_of(target: Target) -> Option<PadControl> {
++    Some(match target {
++        Target::Button(MENU) => PadControl::Menu,
++        Target::Button(VIEW) => PadControl::View,
++        Target::Button(A) => PadControl::A,
++        Target::Button(B) => PadControl::B,
++        Target::Button(X) => PadControl::X,
++        Target::Button(Y) => PadControl::Y,
++        Target::Button(UP) => PadControl::Up,
++        Target::Button(DOWN) => PadControl::Down,
++        Target::Button(LEFT) => PadControl::Left,
++        Target::Button(RIGHT) => PadControl::Right,
++        Target::Button(LEFT_SHOULDER) => PadControl::LeftShoulder,
++        Target::Button(RIGHT_SHOULDER) => PadControl::RightShoulder,
++        Target::Button(LEFT_STICK) => PadControl::LeftStick,
++        Target::Button(RIGHT_STICK) => PadControl::RightStick,
++        Target::LeftTrigger => PadControl::LeftTrigger,
++        Target::RightTrigger => PadControl::RightTrigger,
++        Target::Button(_) | Target::None => return None,
++    })
++}
++
++/// `table` written as a map string (to reuse [`apply`] for the driving
++/// defaults, which replace those keys' on-foot bindings).
++fn defaults_text(table: &[(u8, Target)]) -> String {
++    table
++        .iter()
++        .map(|&(vk, target)| format!("#{vk}:{}", target_name(target)))
++        .collect::<Vec<_>>()
++        .join(",")
++}
++
++/// Applies `map` (`key:control,...`) to `table`: each key named loses its
++/// bindings, then gets those of the entries naming it.
++fn apply(table: &mut Vec<(u8, Target)>, map: &str, source: &str) {
++    let mut entries = Vec::new();
++    for entry in map.split(',').map(str::trim).filter(|e| !e.is_empty()) {
++        let Some((key, control)) = entry.split_once(':') else {
++            tracing::warn!(entry, source, "keyboard binding without ':' ignored");
++            continue;
++        };
++        let key = key.trim();
++        let keys: Vec<Option<u8>> = match expand(key) {
++            [] => vec![parse_key(key)],
++            both => both.iter().map(|k| parse_key(k)).collect(),
++        };
++        let (Some(keys), Some(target)) = (
++            keys.into_iter().collect::<Option<Vec<u8>>>(),
++            parse_target(control.trim()),
++        ) else {
++            tracing::warn!(
++                entry,
++                source,
++                "keyboard binding with an unknown key or control ignored"
++            );
++            continue;
++        };
++        entries.extend(keys.into_iter().map(|vk| (vk, target)));
++    }
++    table.retain(|(vk, _)| !entries.iter().any(|(key, _)| key == vk));
++    table.extend(
++        entries
++            .into_iter()
++            .filter(|(_, target)| *target != Target::None),
++    );
++}
++
++/// A key's virtual key from its name (case ignored); `#<number>` is a
++/// virtual key by number.
++pub(super) fn parse_key(name: &str) -> Option<u8> {
++    if let Some(number) = name.strip_prefix('#') {
++        return number.parse().ok();
++    }
++    let upper = name.to_ascii_uppercase();
++    if let [c] = upper.as_bytes()
++        && (c.is_ascii_uppercase() || c.is_ascii_digit())
++    {
++        return Some(*c);
++    }
++    if let Some(n) = upper.strip_prefix('F').and_then(|n| n.parse::<u8>().ok())
++        && (1..=12).contains(&n)
++    {
++        return Some(0x6F + n);
++    }
++    if let Some(n) = upper.strip_prefix("NUM").and_then(|n| n.parse::<u8>().ok())
++        && n <= 9
++    {
++        return Some(0x60 + n);
++    }
++    Some(match upper.as_str() {
++        "LMB" | "MOUSE1" => VK_LMB,
++        "RMB" | "MOUSE2" => VK_RMB,
++        "MMB" | "MOUSE3" => VK_MMB,
++        "MOUSE4" | "M4" => VK_MOUSE4,
++        "MOUSE5" | "M5" => VK_MOUSE5,
++        "SPACE" => 0x20,
++        "ENTER" | "RETURN" => 0x0D,
++        "ESC" | "ESCAPE" => 0x1B,
++        "TAB" => 0x09,
++        "BACK" | "BACKSPACE" => 0x08,
++        "LSHIFT" => 0xA0,
++        "RSHIFT" => 0xA1,
++        "LCTRL" => 0xA2,
++        "RCTRL" => 0xA3,
++        "LALT" | "ALT" => 0xA4,
++        "RALT" | "ALTGR" => 0xA5,
++        "CAPS" | "CAPSLOCK" => 0x14,
++        "UP" => 0x26,
++        "DOWN" => 0x28,
++        "LEFT" => 0x25,
++        "RIGHT" => 0x27,
++        "INSERT" | "INS" => 0x2D,
++        "DELETE" | "DEL" => 0x2E,
++        "HOME" => 0x24,
++        "END" => 0x23,
++        "PAGEUP" | "PGUP" => 0x21,
++        "PAGEDOWN" | "PGDN" => 0x22,
++        _ => return None,
++    })
++}
++
++/// "SHIFT" and "CTRL" name both keys; [`parse_key`] takes one at a time,
++/// so [`apply`] is given both through this.
++fn expand(name: &str) -> &'static [&'static str] {
++    match name.to_ascii_uppercase().as_str() {
++        "SHIFT" => &["LSHIFT", "RSHIFT"],
++        "CTRL" => &["LCTRL", "RCTRL"],
++        _ => &[],
++    }
++}
++
++/// A control from its name (case ignored).
++pub(super) fn parse_target(name: &str) -> Option<Target> {
++    Some(match name.to_ascii_uppercase().as_str() {
++        "A" => Target::Button(A),
++        "B" => Target::Button(B),
++        "X" => Target::Button(X),
++        "Y" => Target::Button(Y),
++        "LB" => Target::Button(LEFT_SHOULDER),
++        "RB" => Target::Button(RIGHT_SHOULDER),
++        "LT" => Target::LeftTrigger,
++        "RT" => Target::RightTrigger,
++        "L3" | "LS" => Target::Button(LEFT_STICK),
++        "R3" | "RS" => Target::Button(RIGHT_STICK),
++        "UP" | "DUP" => Target::Button(UP),
++        "DOWN" | "DDOWN" => Target::Button(DOWN),
++        "LEFT" | "DLEFT" => Target::Button(LEFT),
++        "RIGHT" | "DRIGHT" => Target::Button(RIGHT),
++        "VIEW" | "BACK" | "SELECT" => Target::Button(VIEW),
++        "MENU" | "START" => Target::Button(MENU),
++        "NONE" | "-" => Target::None,
++        _ => return None,
++    })
++}
++
++fn target_name(target: Target) -> &'static str {
++    match target {
++        Target::Button(A) => "A",
++        Target::Button(B) => "B",
++        Target::Button(X) => "X",
++        Target::Button(Y) => "Y",
++        Target::Button(LEFT_SHOULDER) => "LB",
++        Target::Button(RIGHT_SHOULDER) => "RB",
++        Target::Button(LEFT_STICK) => "L3",
++        Target::Button(RIGHT_STICK) => "R3",
++        Target::Button(UP) => "UP",
++        Target::Button(DOWN) => "DOWN",
++        Target::Button(LEFT) => "LEFT",
++        Target::Button(RIGHT) => "RIGHT",
++        Target::Button(VIEW) => "VIEW",
++        Target::Button(MENU) => "MENU",
++        Target::LeftTrigger => "LT",
++        Target::RightTrigger => "RT",
++        Target::Button(_) | Target::None => "NONE",
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn pad_of(b: &Bindings, driving: bool, keys: &[u8]) -> PadState {
++        pad_for(if driving { &b.drive } else { &b.foot }, |vk| {
++            keys.contains(&vk)
++        })
++    }
++
++    #[test]
++    fn defaults_on_foot_and_driving() {
++        let b = Bindings::new("", "", "", false);
++        let foot = pad_of(
++            &b,
++            false,
++            &[
++                b'E', 0x20, b'R', b'F', 0x09, b'Q', 0xA2, b'C', b'V', 0x1B, VK_LMB, VK_RMB,
++            ],
++        );
++        assert_eq!(
++            foot.buttons,
++            A | X | B | Y | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | RIGHT_STICK | VIEW | MENU
++        );
++        assert_eq!((foot.left_trigger, foot.right_trigger), (1.0, 1.0));
++        // W and S are only the stick on foot.
++        let walk = pad_of(&b, false, b"WS");
++        assert_eq!(
++            (walk.buttons, walk.left_trigger, walk.right_trigger),
++            (0, 0.0, 0.0)
++        );
++
++        let drive = pad_of(&b, true, &[b'W', 0x20, b'E', b'F']);
++        assert_eq!(drive.right_trigger, 1.0);
++        assert_eq!(drive.buttons, RIGHT_SHOULDER | LEFT_STICK | Y);
++        assert_eq!(pad_of(&b, true, b"S").left_trigger, 1.0);
++        assert_eq!(b.drive_key, Some(b'B'));
++    }
++
++    #[test]
++    fn maps_from_the_environment() {
++        let b = Bindings::new(
++            "E:RIGHT, T:A ,G:none,Mouse4:LB,bogus,X:Q",
++            "Space:A",
++            "none",
++            true,
++        );
++        assert_eq!(pad_of(&b, false, b"E").buttons, RIGHT);
++        assert_eq!(pad_of(&b, false, b"T").buttons, A);
++        assert_eq!(pad_of(&b, false, b"G").buttons, 0);
++        assert_eq!(pad_of(&b, false, &[VK_MOUSE4]).buttons, LEFT_SHOULDER);
++        // Untouched keys keep their defaults.
++        assert_eq!(pad_of(&b, false, &[0xA0]).buttons, A);
++        assert_eq!(pad_of(&b, true, &[0x20]).buttons, A);
++        assert_eq!(pad_of(&b, true, b"W").right_trigger, 1.0);
++        assert_eq!(b.drive_key, None);
++        assert!(b.drive_auto);
++    }
++
++    #[test]
++    fn shift_and_ctrl_name_both_keys() {
++        let b = Bindings::new("Shift:none,Ctrl:A", "", "", false);
++        assert_eq!(pad_of(&b, false, &[0xA0, 0xA1]).buttons, 0);
++        assert_eq!(pad_of(&b, false, &[0xA2]).buttons, A);
++        assert_eq!(pad_of(&b, false, &[0xA3]).buttons, A);
++    }
++
++    #[test]
++    fn key_and_control_names() {
++        assert_eq!(parse_key("space"), Some(0x20));
++        assert_eq!(parse_key("f5"), Some(0x74));
++        assert_eq!(parse_key("num3"), Some(0x63));
++        assert_eq!(parse_key("q"), Some(b'Q'));
++        assert_eq!(parse_key("#65"), Some(65));
++        assert_eq!(parse_key("nope"), None);
++        assert_eq!(parse_target("rt"), Some(Target::RightTrigger));
++        assert_eq!(parse_target("start"), Some(Target::Button(MENU)));
++        assert_eq!(parse_target("zz"), None);
++    }
++
++    #[test]
++    fn prompts_show_the_first_key() {
++        let keys = Bindings::new("", "", "", false).prompt_keys();
++        let first = |c: PadControl| keys.iter().find(|(k, _)| *k == c).map(|(_, v)| v[0]);
++        assert_eq!(first(PadControl::A), Some(b'E'));
++        assert_eq!(first(PadControl::X), Some(0x20));
++        assert_eq!(first(PadControl::RightTrigger), Some(VK_LMB));
++        assert_eq!(first(PadControl::LeftStickUp), Some(b'W'));
++        assert_eq!(first(PadControl::RightStickUp), None);
++    }
++}
